@@ -1359,8 +1359,11 @@ func (s *Store) RecordIncidentAlert(incidentID, notifierID int64, sent AlertSent
 	return err
 }
 
+// ResolveIncident closes the open incident of a monitor at the given time,
+// or at its start if that comes later: the time comes from a check result,
+// and results of different locations can arrive out of order.
 func (s *Store) ResolveIncident(monitorID int64, at int64) error {
-	_, err := s.db.Exec(`UPDATE incidents SET resolved_at = ? WHERE monitor_id = ? AND resolved_at = 0`, at, monitorID)
+	_, err := s.db.Exec(`UPDATE incidents SET resolved_at = CASE WHEN started_at > ? THEN started_at ELSE ? END WHERE monitor_id = ? AND resolved_at = 0`, at, at, monitorID)
 	return err
 }
 

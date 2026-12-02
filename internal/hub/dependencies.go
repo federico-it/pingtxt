@@ -199,12 +199,8 @@ func (h *Hub) holdDoneLocked(hd *depHold, now time.Time) bool {
 // depTick opens the incidents of monitors whose held alert can go out, and
 // keeps blocked monitors up to date when the monitors they depend on change.
 func (h *Hub) depTick(now time.Time) {
-	type change struct {
-		m     *store.Monitor
-		alert string
-		cause string
-	}
-	var changes []change
+	var changed []*monState
+	at := now.UnixMilli()
 	h.mu.Lock()
 	for _, st := range h.monitors {
 		if st.m.Paused || len(st.m.DependsOn) == 0 || (st.real != StatusDown && st.blockedBy == 0 && st.hold == nil) {
@@ -214,16 +210,16 @@ func (h *Hub) depTick(now time.Time) {
 		if alert == "" {
 			continue
 		}
-		c := change{m: st.m, alert: alert}
+		cause := ""
 		if alert == StatusDown {
-			c.cause = h.causesLocked(st)
+			cause = h.causesLocked(st)
 		}
-		changes = append(changes, c)
+		h.queueRaiseLocked(st, alert, cause, at)
+		changed = append(changed, st)
 	}
 	h.mu.Unlock()
-	at := now.UnixMilli()
-	for _, c := range changes {
-		h.raise(c.m, c.alert, c.cause, at)
+	for _, st := range changed {
+		h.flushRaises(st)
 	}
 }
 

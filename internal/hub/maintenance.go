@@ -56,10 +56,9 @@ func (h *Hub) ActiveMaintenance(m *store.Monitor) (*store.Maintenance, time.Time
 // without waiting for the next check result.
 func (h *Hub) maintTick(now time.Time) {
 	type change struct {
+		st     *monState
 		m      *store.Monitor
 		status string
-		alert  string
-		cause  string
 	}
 	var changes []change
 	h.mu.Lock()
@@ -81,16 +80,19 @@ func (h *Hub) maintTick(now time.Time) {
 				status = StatusPending
 			}
 		}
-		c := change{m: st.m, status: status, alert: h.alertLocked(st, now, false)}
-		if c.alert == StatusDown {
-			c.cause = h.causesLocked(st)
+		c := change{st: st, m: st.m, status: status}
+		alert := h.alertLocked(st, now, false)
+		cause := ""
+		if alert == StatusDown {
+			cause = h.causesLocked(st)
 		}
 		if status != st.m.Status {
 			st.m.Status = status
 			st.m.StatusSince = now.UnixMilli()
-		} else if c.alert == "" {
+		} else if alert == "" {
 			continue
 		}
+		h.queueRaiseLocked(st, alert, cause, now.UnixMilli())
 		changes = append(changes, c)
 	}
 	h.mu.Unlock()
@@ -99,7 +101,7 @@ func (h *Hub) maintTick(now time.Time) {
 	for _, c := range changes {
 		_ = h.store.SetMonitorStatus(c.m.ID, c.status, at)
 		h.log.Info("maintenance", "monitor", c.m.Name, "status", c.status)
-		h.raise(c.m, c.alert, c.cause, at)
+		h.flushRaises(c.st)
 	}
 }
 

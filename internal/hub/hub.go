@@ -125,6 +125,20 @@ type monState struct {
 
 	busy  bool      // a local check is queued or running
 	stats *monStats // last 24h of results, for the dashboard
+
+	// raises are the incident changes decided by alertLocked and not yet
+	// written, oldest first; raiseMu lets one goroutine at a time run them.
+	// See queueRaiseLocked.
+	raises  []pendingRaise
+	raiseMu sync.Mutex
+}
+
+// pendingRaise is an incident change waiting to be written, see raise.
+type pendingRaise struct {
+	m     *store.Monitor
+	alert string
+	cause string
+	at    int64 // unix ms
 }
 
 // Hub is the central server.
@@ -684,6 +698,7 @@ func (h *Hub) HandleResult(loc string, r check.Result) {
 	since := m.StatusSince
 	name := m.Name
 	alert := h.alertLocked(st, time.Now(), true)
+	h.queueRaiseLocked(st, alert, cause, r.At)
 	degraded := ""
 	if changed && !m.Paused && st.blockedBy == 0 {
 		degraded = degradedChange(prev, display)
@@ -715,7 +730,7 @@ func (h *Hub) HandleResult(loc string, r check.Result) {
 			h.log.Error("insert server metrics", "err", err)
 		}
 	}
-	h.raise(m, alert, cause, r.At)
+	h.flushRaises(st)
 	if degraded != "" {
 		ev := Event{Kind: KindDegraded, MonitorID: m.ID, Monitor: name, Target: eventTarget(m), Status: degraded, At: r.At}
 		if degraded == StatusDegraded {
@@ -1000,6 +1015,39 @@ func (h *Hub) alertLocked(st *monState, now time.Time, fresh bool) string {
 		return StatusUp
 	}
 	return ""
+}
+
+// queueRaiseLocked queues the incident change alertLocked just decided
+// (nothing for an empty alert). Call with h.mu held, then flushRaises once
+// h.mu is released.
+//
+// Results of one monitor arrive from several agents at the same time, each
+// on its own goroutine, and raise runs after h.mu is released. Without the
+// queue the resolve of a short outage can reach the database before the
+// insert that opens it, and the incident then stays open for good.
+func (h *Hub) queueRaiseLocked(st *monState, alert, cause string, at int64) {
+	if alert == "" {
+		return
+	}
+	st.raises = append(st.raises, pendingRaise{m: st.m, alert: alert, cause: cause, at: at})
+}
+
+// flushRaises runs the queued incident changes of a monitor one at a time,
+// in the order they were decided. Call without h.mu held.
+func (h *Hub) flushRaises(st *monState) {
+	st.raiseMu.Lock()
+	defer st.raiseMu.Unlock()
+	for {
+		h.mu.Lock()
+		if len(st.raises) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		p := st.raises[0]
+		st.raises = st.raises[1:]
+		h.mu.Unlock()
+		h.raise(p.m, p.alert, p.cause, p.at)
+	}
 }
 
 // raise opens or resolves the incident and sends notifications. Channels
